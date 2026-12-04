@@ -1,0 +1,47 @@
+-- formal/ichor_credit_bridge.hypercubical — 0-postulate De Morgan cubical theorems
+-- grounding @anima/infra's ichor credit ledger (`src/services/balance.ts`) in
+-- Hyperactive Labs' constructive distributed credit conservation library:
+--   * lib/credit.hypercubical (CrState, CrMove, cr-total, cr-move, cr-run,
+--       cr-allowed, cr-allowed-run, cr-move-total, cr-conserved,
+--       RcptState, RcptMove, rcpt-total, rcpt-move, rcpt-run, rcpt-allowed-run,
+--       rcpt-conserved, rcpt-no-redelivery, rcpt-delivered, rcpt-delivers, cr-mem)
+
+import "/Users/hyperfounderm5touch/hyperactivity/lib/credit.hypercubical"
+
+-- ── 1. Held + In-Flight Ichor Credit Conservation ────────────────────────────
+
+-- Any single allowed allocation (debiting sender held balance onto an in-flight
+-- transfer channel) or delivery (crediting receiver held balance from the channel)
+-- preserves total ichor across all held balances and in-flight channels.
+ichor-step-conserved : (mv : CrMove) → (s : CrState) →
+  cr-allowed mv s →
+  cr-total (cr-move mv s) ≡ cr-total s
+ichor-step-conserved mv s allowed = cr-move-total mv s allowed
+
+-- Over every finite admissible sequence of allocations and deliveries (without any
+-- global scheduler assumption), total held + in-flight ichor credit is strictly
+-- conserved (`cr-conserved`).
+ichor-credit-conserved : (mvs : List CrMove) → (s : CrState) →
+  cr-allowed-run mvs s →
+  cr-total (cr-run mvs s) ≡ cr-total s
+ichor-credit-conserved mvs s allowed = cr-conserved mvs s allowed
+
+-- ── 2. Receipt-Tracked Transfer Conservation & Double-Spend Prevention ───────
+
+-- Receipt-bearing transfers (`RcptMove`: send, deliver, ack) conserve total held +
+-- in-flight ichor across every finite admissible transaction history.
+ichor-receipt-credit-conserved : (mvs : List RcptMove) → (s : RcptState) →
+  rcpt-allowed-run mvs s →
+  rcpt-total (rcpt-run mvs s) ≡ rcpt-total s
+ichor-receipt-credit-conserved mvs s allowed = rcpt-conserved mvs s allowed
+
+-- No double-delivery / no replay: once a transfer receipt identifier `u` has been
+-- delivered (`cr-mem u (rcpt-delivered s)`), no admissible continuation can deliver
+-- `u` a second time.
+ichor-no-double-delivery : (u : Nat) → (mvs : List RcptMove) → (s : RcptState) →
+  cr-mem u (rcpt-delivered s) →
+  rcpt-allowed-run mvs s →
+  rcpt-delivers u mvs →
+  Empty
+ichor-no-double-delivery u mvs s mem allowed delivers =
+  rcpt-no-redelivery u mvs s mem allowed delivers

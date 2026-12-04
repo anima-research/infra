@@ -73,12 +73,16 @@ export function generateId(): string {
 }
 
 /**
- * Run a function in a transaction
+ * Run a function in a transaction.
+ * Uses IMMEDIATE mode when supported by the SQLite driver so read-modify-write
+ * balance operations serialize cleanly under concurrent access.
  */
 export function withTransaction<T>(
   db: Database.Database,
   fn: () => T
 ): T {
   const transaction = db.transaction(fn)
-  return transaction()
+  return typeof transaction.immediate === 'function'
+    ? transaction.immediate()
+    : transaction()
 }
