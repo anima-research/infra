@@ -8,10 +8,24 @@ import type { BalanceRow } from '../types/index.js'
 import { getGlobalConfig } from './config.js'
 import { createTransaction } from './transaction.js'
 import { withTransaction } from '../db/connection.js'
-import { InsufficientBalanceError } from '../utils/errors.js'
+import { InsufficientBalanceError, InvalidTransferError, ValidationError } from '../utils/errors.js'
 import { logger } from '../utils/logger.js'
 import { getGlobalEffectiveRegenRate } from './roles.js'
 import { resolveRoleModifiers, type RoleConfigModifierRow } from './role-resolution.js'
+
+/**
+ * Parse a SQLite UTC timestamp (`YYYY-MM-DD HH:MM:SS`) or ISO-8601 string into a Date.
+ * SQLite's `datetime('now')` omits the trailing `Z`; passing it directly to `new Date()`
+ * interprets it as local time rather than UTC, causing regen drift or instant regen exploits
+ * on non-UTC hosts.
+ */
+export function parseUtcTimestamp(raw: string): Date {
+  const trimmed = raw.trim()
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)) {
+    return new Date(trimmed.replace(' ', 'T') + 'Z')
+  }
+  return new Date(trimmed)
+}
 
 /**
  * Calculate regenerated balance based on time elapsed
@@ -20,16 +34,26 @@ export function calculateRegenBalance(
   storedAmount: number,
   lastRegenAt: Date,
   regenRate: number,
-  maxBalance: number
+  maxBalance: number,
+  now: Date = new Date()
 ): { currentBalance: number; regenAmount: number } {
-  const now = new Date()
-  const hoursSinceRegen = (now.getTime() - lastRegenAt.getTime()) / (1000 * 60 * 60)
-  const regenAmount = Math.max(0, hoursSinceRegen * regenRate)
-  const currentBalance = Math.min(maxBalance, storedAmount + regenAmount)
+  const safeStored = Number.isFinite(storedAmount) ? Math.max(0, storedAmount) : 0
+  const safeMax = Number.isFinite(maxBalance) ? Math.max(0, maxBalance) : safeStored
+  const safeRate = Number.isFinite(regenRate) && regenRate > 0 ? regenRate : 0
+
+  const lastMs = lastRegenAt.getTime()
+  const nowMs = now.getTime()
+  const hoursSinceRegen =
+    Number.isFinite(lastMs) && Number.isFinite(nowMs)
+      ? Math.max(0, (nowMs - lastMs) / (1000 * 60 * 60))
+      : 0
+
+  const rawRegen = hoursSinceRegen * safeRate
+  const currentBalance = Math.max(0, Math.min(safeMax, safeStored + rawRegen))
 
   return {
     currentBalance,
-    regenAmount: currentBalance - storedAmount,
+    regenAmount: Math.max(0, currentBalance - safeStored),
   }
 }
 
@@ -206,7 +230,7 @@ export function getBalance(
     }
   }
 
-  const lastRegenAt = new Date(row.last_regen_at)
+  const lastRegenAt = parseUtcTimestamp(row.last_regen_at)
   
   // For regen rate: use server context if available, otherwise check global cached roles
   // This implements "best role follows you everywhere"
@@ -261,7 +285,7 @@ function applyRegen(
     throw new Error(`Balance not found for user ${userId}`)
   }
 
-  const lastRegenAt = new Date(row.last_regen_at)
+  const lastRegenAt = parseUtcTimestamp(row.last_regen_at)
   const { currentBalance, regenAmount } = calculateRegenBalance(
     row.amount,
     lastRegenAt,
@@ -298,6 +322,10 @@ export function deductBalance(
   botDiscordId: string,
   messageId: string
 ): { balanceAfter: number; transactionId: string } {
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new ValidationError('Deduction amount must be a non-negative finite number', 'amount')
+  }
+
   return withTransaction(db, () => {
     const effectiveRegenRate = getEffectiveRegenRate(db, serverDiscordId, userRoles)
     const effectiveMaxBalance = getEffectiveMaxBalance(db, serverDiscordId, userRoles)
@@ -354,6 +382,10 @@ export function deductBalanceSimple(
   type: 'bounty_star' | 'spend',
   metadata?: Record<string, unknown>
 ): { balanceAfter: number; transactionId: string } {
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new ValidationError('Deduction amount must be a non-negative finite number', 'amount')
+  }
+
   return withTransaction(db, () => {
     const globalConfig = getGlobalConfig()
 
@@ -415,6 +447,13 @@ export function addBalance(
   type: 'grant' | 'reward' | 'tip' | 'transfer' | 'revoke',
   metadata?: Record<string, unknown>
 ): { balanceAfter: number; transactionId: string } {
+  if (!Number.isFinite(amount)) {
+    throw new ValidationError('Amount must be a finite number', 'amount')
+  }
+  if (type !== 'revoke' && amount < 0) {
+    throw new ValidationError('Credit amount must be non-negative', 'amount')
+  }
+
   return withTransaction(db, () => {
     const globalConfig = getGlobalConfig()
 
@@ -431,7 +470,8 @@ export function addBalance(
       effectiveMaxBalance
     )
 
-    const newBalance = Math.min(effectiveMaxBalance, currentBalance + amount)
+    // Clamp both ends: never exceed effective cap and never go negative (e.g. on revoke).
+    const newBalance = Math.max(0, Math.min(effectiveMaxBalance, currentBalance + amount))
 
     // Update balance
     db.prepare(`
@@ -478,6 +518,13 @@ export function transferBalance(
   toBalanceAfter: number
   transactionId: string
 } {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new InvalidTransferError('Amount must be a positive finite number')
+  }
+  if (fromUserId === toUserId) {
+    throw new InvalidTransferError('Cannot transfer to yourself')
+  }
+
   return withTransaction(db, () => {
     const globalConfig = getGlobalConfig()
 

@@ -94,10 +94,28 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\b[a-fA-F0-9]{32,}\b/g,                                    // hex digest/token embedded in a larger string
 ]
 
+/** URL with embedded user:password@ credentials (e.g. postgres://user:pass@host/db). */
+const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi
+
+/** Authorization header with scheme + secret (`Authorization: Bearer|Basic|Token <secret>`). */
+const AUTH_HEADER_SCHEME =
+  /(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)(["']?)([^\s"',]{6,})\2/gi
+
+/** Bare `Bearer <token>` credential (e.g. in CLI argv or header value). */
+const BARE_BEARER_TOKEN = /(\bbearer\s+)(["']?)([A-Za-z0-9._~+/=-]{8,})\2/gi
+
 /**
- * `<credential-ish label><separator><value>` embedded in a single-line string.
- * Catches CLI args and HTTP headers, e.g.
- * `--header "X-Browser-Use-API-Key: bu_..."` or `--api-key=abc123`.
+ * Structured multi-line key/value assignment (e.g. YAML parse error quoting
+ * `  token: dev-bot-token` or an env/header line). Anchored to line start so
+ * multi-line prose (system prompts) is not disturbed.
+ */
+const MULTILINE_KV_ASSIGNMENT =
+  /^(\s*(?:[A-Za-z0-9_.-]*?(?:api[-_ ]?key|access[-_ ]?key|secret|token|password|passwd|authorization|auth|bearer)[A-Za-z0-9_-]*))(\s*[:=]\s*)(["']?)([^\s"',]{6,})\3(\s*)$/i
+
+/**
+ * `<credential-ish label><separator><value>` embedded in a short line.
+ * Catches CLI args, HTTP headers, and YAML parse error context lines, e.g.
+ * `--header "X-Browser-Use-API-Key: bu_..."`, `--api-key=abc123`, or `  token: dev-bot-token`.
  */
 const INLINE_ASSIGNMENT =
   /((?:api[-_ ]?key|access[-_ ]?key|secret|token|password|passwd|authorization|auth|bearer)[A-Za-z_-]*)(\s*[:=]\s*)(["']?)([^\s"',]{8,})\3/gi
@@ -163,13 +181,48 @@ export function redactString(value: string): string {
     result = result.replace(pattern, REDACTED)
   }
 
-  if (result.length <= INLINE_SCAN_MAX_LENGTH && !result.includes('\n')) {
-    INLINE_ASSIGNMENT.lastIndex = 0
-    result = result.replace(
-      INLINE_ASSIGNMENT,
-      (_match, label: string, separator: string, quote: string) =>
-        `${label}${separator}${quote}${REDACTED}${quote}`,
+  URL_CREDENTIALS.lastIndex = 0
+  result = result.replace(URL_CREDENTIALS, `$1${REDACTED}$3`)
+
+  const scrubAuthSchemes = (line: string): string => {
+    AUTH_HEADER_SCHEME.lastIndex = 0
+    let out = line.replace(
+      AUTH_HEADER_SCHEME,
+      (_match, prefix: string, quote: string) => `${prefix}${quote}${REDACTED}${quote}`,
     )
+    BARE_BEARER_TOKEN.lastIndex = 0
+    out = out.replace(
+      BARE_BEARER_TOKEN,
+      (_match, prefix: string, quote: string) => `${prefix}${quote}${REDACTED}${quote}`,
+    )
+    return out
+  }
+
+  if (!result.includes('\n')) {
+    if (result.length <= INLINE_SCAN_MAX_LENGTH) {
+      result = scrubAuthSchemes(result)
+      INLINE_ASSIGNMENT.lastIndex = 0
+      result = result.replace(
+        INLINE_ASSIGNMENT,
+        (_match, label: string, separator: string, quote: string) =>
+          `${label}${separator}${quote}${REDACTED}${quote}`,
+      )
+    }
+  } else {
+    // Multi-line strings (e.g. YAML parse errors quoting offending source lines)
+    // scrub structured key/value and auth header lines without disturbing prose.
+    result = result
+      .split('\n')
+      .map(line => {
+        if (line.length > INLINE_SCAN_MAX_LENGTH) return line
+        const afterAuth = scrubAuthSchemes(line)
+        return afterAuth.replace(
+          MULTILINE_KV_ASSIGNMENT,
+          (_match, label: string, separator: string, quote: string, _val: string, tail: string) =>
+            `${label}${separator}${quote}${REDACTED}${quote}${tail}`,
+        )
+      })
+      .join('\n')
   }
 
   return result
